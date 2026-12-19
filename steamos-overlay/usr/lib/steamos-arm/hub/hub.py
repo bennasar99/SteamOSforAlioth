@@ -945,7 +945,28 @@ def flatpak_video_accel(ref: str, spec: dict) -> list[str]:
 
 # Flatpaks not started by the hub that should still decode on the video core.
 # They get a persistent per-app override instead of launch options.
-VIDEO_ACCEL_EXTRA = {"org.mozilla.firefox": {}}
+# Moonlight: Steam/game mode starts it with a plain `flatpak run`, not through
+# the hub's run(), so the catalog entry's launch options never reach the app;
+# the persistent override is what hands it the decoder. video-accel-sync
+# re-applies it at every login and skips apps that are not installed, so it
+# also survives anything that clears the overrides dir. (The link permission
+# for sandboxed clients is a separate fix -- 77-alioth-access.conf; without
+# it the override points at a driver the sandbox may not be allowed to use.)
+VIDEO_ACCEL_EXTRA = {
+    "org.mozilla.firefox": {},
+    # Moonlight's HEVC goes to the kernel's V4L2 decoder, not to the VA-API
+    # driver: Moonlight-qt 6.2.0's FFmpegVideoDecoder::initialize() tries the
+    # decoder named by HEVC_DECODER_HINT before any hardware selection, and
+    # the sandbox FFmpeg has hevc_v4l2m2m. The VA-API HEVC path is blocked
+    # (NVENC keeps the short-term ref-pic set in the SPS; the VA-API struct
+    # carries only its count, never its contents -- see the plan doc's
+    # 2026-12-19 section), so without the hint HEVC would paint green or
+    # decode on the CPU. H.264 deliberately stays on VA-API: no H264 hint.
+    "com.moonlight_stream.Moonlight": {
+        "gbm_nv12": True,
+        "env": {"HEVC_DECODER_HINT": "hevc_v4l2m2m"},
+    },
+}
 
 
 FIREFOX_PREFS_MARK = "// steamos-arm: hardware video decoding"

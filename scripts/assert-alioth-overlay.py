@@ -451,6 +451,29 @@ nospatial_pm = 'permission_manager_name = "steamos-default-nospatial"' in wp_src
 check("关了空间音频就选 nospatial 权限管理器", spatial_off == nospatial_pm,
       f"spatial-node-config 被禁={spatial_off}，选了 nospatial 管理器={nospatial_pm}")
 
+# 2026-12-18：flatpak 客户端是同一场撞名的另一扇门 —— Valve 的
+# find-flatpak-access.lua 把 access="flatpak" 的客户端按 media.category
+# 分成 "flatpak" / "flatpak-manager"，10-access.conf 把前者送进
+# steamos-restricted（rx，没有 link 权限）、后者送进 steamos-default
+# （照旧剝 alsa_output.platform-sound.HiFi__Speaker__sink）。Frame 上
+# flatpak 应用走空间音频 filter chain，这台机器上没有，于是 Moonlight
+# 这类 flatpak 应用全部无声，错误链和上面一模一样（can't link ports:
+# Operation not permitted + any=rwxm-）。77 必须把这三个入口都指向
+# nospatial，缺一个就断言失败。
+acc77 = os.path.join(WPD, "77-alioth-access.conf")
+try:
+    with open(acc77, encoding="utf-8") as fh:
+        src77 = fh.read()
+except OSError:
+    src77 = ""
+rules77 = src77[src77.index("access.rules"):] if "access.rules" in src77 else ""
+check("77 把 flatpak 客户端也路由到 nospatial",
+      'access = "flatpak"' in rules77
+      and 'access = "flatpak-manager"' in rules77
+      and rules77.count('permission_manager_name = "steamos-default-nospatial"') >= 2,
+      "77-alioth-access.conf 必须把 default/flatpak/flatpak-manager 都指向 "
+      "steamos-default-nospatial，否则 flatpak 应用（Moonlight 等）无声")
+
 # 10. Steam 的电源 UI。The handheld RUNSTEAM.sh makes Steam render the
 #     Performance page; Performance Profile, TDP and Manual GPU Clock are
 #     served by steamos-arm-power. There is no konkrd/odin3d, so the service
@@ -687,6 +710,29 @@ else:
         check("迁移清单", not bad,
               f"{len(moves)} 项，全部是运行期只读数据" if not bad
               else "包含启动关键路径: " + ", ".join(bad))
+
+    # 2026-12-19：Moonlight 的 HEVC 硬件解码全靠这个环境变量，而它当时是
+    # 手工 flatpak override 设到手机上的 —— 不写进 hub.py，刷新后就没了，
+    # 且没有任何报错：Moonlight-qt 6.2.0 的 initialize() 先按
+    # HEVC_DECODER_HINT 点名找解码器（app/streaming/video/ffmpeg.cpp），
+    # 找不到才走正常硬件选择；没有 hint，HEVC 要么软解、要么（若部署了
+    # 带 HEVC 广告 + 提交守卫的驱动）整片绿。VA-API 的 HEVC 路径差参考
+    # 图像集重建：NVENC 把它放在 SPS 里（sps_flag=1），VA-API 结构只给
+    # 数量（num_short_term_ref_pic_sets）和跳过提示（st_rps_bits），不给
+    # 内容。所以 hint 必须随 VIDEO_ACCEL_EXTRA 进镜像，每次登录由
+    # video-accel-sync 重新应用。症状（HEVC 没走硬件）离原因（dict 里少
+    # 一个键）很远，和 77-alioth-access.conf 那条同一类。
+    HUB = "steamos-overlay/usr/lib/steamos-arm/hub/hub.py"
+    try:
+        with io.open(HUB, encoding="utf-8") as fh:
+            hub_src = fh.read()
+    except OSError:
+        hub_src = ""
+    hint_ok = '"HEVC_DECODER_HINT": "hevc_v4l2m2m"' in hub_src
+    check("Moonlight 的 HEVC_DECODER_HINT 在 VIDEO_ACCEL_EXTRA 里", hint_ok,
+          "hub.py 必须给 Moonlight 配 env HEVC_DECODER_HINT=hevc_v4l2m2m，"
+          "否则刷新后 HEVC 不走 V4L2 硬件解码" if not hint_ok
+          else "VIDEO_ACCEL_EXTRA 里 Moonlight 带 HEVC_DECODER_HINT=hevc_v4l2m2m")
 
 print()
 if fails:

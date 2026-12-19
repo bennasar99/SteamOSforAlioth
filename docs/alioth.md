@@ -2270,6 +2270,72 @@ Valve 已经为「没有空间音频」准备了一个管理器：`steamos-defau
 事故那次用户闻到糊味是真的。但后来几轮「还是没声音」现在知道是这个权限问题，
 和硬件无关。所以「听筒已经损坏」这个结论此前拿到的证据比我以为的少。
 
+## Flatpak 应用没声音：同一场撞名的第二扇门（2026-12-18）
+
+Moonlight（flatpak）画面正常、声音没有；宿主的 paplay 却正常。沙箱里
+`paplay` 报 `Stream error: Timeout`，wireplumber 日志：
+
+```
+Found config 'steamos-default' PM for client 'paplay'
+Updating permissions on client 65: any=rwxm-
+```
+
+pipewire 日志（`pw-metadata -n settings 0 log.level 4` 打开后）：
+
+```
+link-factory: can't link ports 70 and 41: Operation not permitted
+```
+
+和 2026-10-24 的事故一模一样的错误链，但走的是另一扇门：Valve 的
+`find-flatpak-access.lua` 把 pipewire `access="flatpak"` 的客户端按
+`media.category` 改成 `"flatpak"` / `"flatpak-manager"`，10-access.conf 把
+前者送进 `steamos-restricted`（`default_permissions="rx"`，本来就没有 link
+权限，sink 也还在剥夺列表里），后者送进 `steamos-default`（照旧剝
+`alsa_output.platform-sound.HiFi__Speaker__sink`，逐字撞名）。上面的
+77-alioth-access.conf 只盖了 `access="default"` 这一扇门；Frame 上 flatpak
+应用被故意送进空间音频的 filter chain，这台机器上没有 filter chain，它们
+无处可连。修法：77 把 `flatpak` / `flatpak-manager` 也指向
+`steamos-default-nospatial`。修完沙箱 `paplay` rc=0，宿主不受影响。
+
+`assert-alioth-overlay.py` 加了一条：77 必须把 default/flatpak/flatpak-manager
+三个入口都指向 nospatial，缺一个就失败。
+
+另案：沙箱里原生 PipeWire 客户端（pw-play/pw-cli）连不上是**正常的** ——
+flatpak 只递 pulse socket（`/run/flatpak/pulse/native`），不递
+`/run/user/<uid>/pipewire-0`；Moonlight/SDL 走 pulse，不受影响。
+
+## Desktop 模式切过去又弹回 Gaming 模式：Valve 旧 plasma.desktop（2026-12-18）
+
+现象：Steam 里切 Desktop Mode，画面一闪又回到 gaming mode。
+
+sddm 日志把链路记得很清楚：选中 `plasma.desktop` → 命令是
+`start-gamescope-session plasma-session.target` → `plasma-session.target`
+`Requires=gamescope-session.service` → gamescope 脚本里没有任何 plasma
+分支（grep 无一处）→ 跑起来的还是 gamescope 合成器。Plasma 从头
+到尾没被碰过。也就是说 Valve 旧 `plasma.desktop` 在这台机器上
+**永远**到不了 Plasma，不是偶发崩溃。
+
+根因是部署缺口，不是新坏的文件：这台机器的 rootfs（9/25 的镜像）
+早于 10/28 的 desktop 修复（54c9f08，`plasma.desktop ->
+sm8550-startplasma`）；`apply-alioth-desktop.sh` 从没在这台机器上跑过
+（plasma.desktop 还是镜像原件、没有 sm8550-* 文件、10/28 的
+steamos-arm-stock 备份是 de-VR 那次留下的，不含 plasma.desktop）。
+54c9f08 自己的文档就写了「运行中的手机要等下次重建或手动部署」，
+两样都没发生。和视频解码那批改动无关：当天动的文件（内核/固件/
+vaapi/wireplumber/hub/flatpak）没一个碰会话文件，plasma.desktop 是
+9/25 的、start-gamescope-session 是 10/28 的，都早于当天。
+
+修法（2026-12-18 已做）：把 steamos-overlay + apply-alioth-desktop.sh
+推到 /tmp/desktop，`sudo bash .../apply-alioth-desktop.sh /` 直接部署到
+活 rootfs（脚本幂等，原件进 steamos-arm-stock）。验证：game→desktop
+起来的是 `sm8550-startplasma → startplasma-wayland → kwin_wayland`，
+`plasma-plasmashell.service` active；desktop→game 回 gamescope 正常。
+镜像构建的 4a1 步本来就调这个脚本，所以之后的新镜像自带修复。
+
+另：新版 steamos-session-select 对 Lenovo Legion（elden/baldur）走
+「重启进会话」而不是热切（那两块屏交接会卡显示控制器）；alioth 不是
+Lenovo，走正常热切路径。
+
 ## GPU 占用率仍然为 0：MangoHud 把路径写死成了 dri/0（2026-10-24）
 
 0028 把 `perf_now` 加进了 msm 的 debugfs，真机也读得出数（4 / 5），但叠加面板
@@ -2748,3 +2814,51 @@ Steam 界面一模一样，右侧恢复可点（真机确认）。
 这害得一轮测试白做：改完直接重启 Steam，启动项其实还是旧的，用户反馈"还是点不
 到"被当成了假设被证伪 —— 那个结论是错的。现在的做法是停服务→改→起服务→回读
 确认。
+
+## HEVC 硬件解码：走 V4L2 提示，不走 VA-API（2026-12-19）
+
+Moonlight 的 HEVC 流现在走内核的 V4L2 解码器（`hevc_v4l2m2m` → `/dev/video0`
+→ iris 固件），不走 VA-API 驱动。修法是一个环境变量：hub.py 的
+`VIDEO_ACCEL_EXTRA` 给 Moonlight 加了 `HEVC_DECODER_HINT=hevc_v4l2m2m`，每次
+登录由 `video-accel-sync` 重新应用；`assert-alioth-overlay.py` 断言它在
+（红绿都验过：删掉这行断言就红）。
+
+为什么不走 VA-API：NVENC 把短期参考图像集放在 SPS 里
+（`short_term_ref_pic_set_sps_flag=1`），而 `VAPictureParameterBufferHEVC`
+只有集合的**数量**（`num_short_term_ref_pic_sets`）和跳过提示
+（`st_rps_bits`），**没有内容**（POC 差值）。抓的那条流 485 帧里 475 帧引用
+SPS 里的集合；驱动的守卫（内容未知就不提交，免得喂状态化固件垃圾）于是跳过
+每一帧 —— 画面全绿。守卫起了作用：固件没卡死，H.264 完好。证据在
+`~/.var/app/com.moonlight_stream.Moonlight/data/msm-va.log`（970 行
+`hevc pic`、485 行守卫）和 8.3 MB 的 `hevc-synth.hevc`。VA-API 这条路要通，
+得从 POC 差值重建参考集、先对软件解码器离线验证再碰固件 —— 代码（`hevc.c`）
+还在工作区，没提交。
+
+为什么 V4L2 这条路通：Kettle Linux 的 RP5（SM8250，和 alioth 同一颗 SoC）
+整条视频链都不走 VA-API —— Firefox 用 rpi-ffmpeg 的 `*_v4l2m2m`，Remote Play
+用 Valve `streaming_client` 的 V4L2 解码器，Moonlight 用对着 rpi-ffmpeg 编译、
+关掉 libva 的 moonlight-qt 6.2.0（和 Moonlight flatpak 同版本）。他们的固件
+是 linux-firmware 的 `qcom/vpu/vpu20_p4.mbn` —— 和 alioth 套件里
+`qcom/vpu-1.0/venus.mbn` 是同一个镜像（port DTS 的 `firmware-name` 指过去）。
+实测：沙箱 ffmpeg 用 `hevc_v4l2m2m` 解了 90+300 帧 720p（`/dev/video0`，
+`iris_driver`，NV12），热态 ~830 fps，第 150 帧的 signalstats 和软件解码器
+**逐位一致**（YAVG 126.062 / UAVG 126.649 / VAVG 125.477）—— 是真画面，不是
+绿帧。Moonlight-qt 6.2.0 的 `initialize()` 会先按 `HEVC_DECODER_HINT` 点名找
+解码器，所以一个变量就把 HEVC 引到了 V4L2 上。H.264 故意不动（没有
+`H264_DECODER_HINT`），继续走 VA-API。
+
+实测确认（2026-12-19）：NVENC HEVC 8-bit 流，画面正常。日志法证：会话期间
+`msm-va.log` 有写入（只有初始化块），`hevc pic` 计数停在 970，
+`hevc-synth.hevc` 没变 —— 如果 hint 失败，正常选择下一步就会试 VA-API HEVC，
+`MSM_VA_DEBUG=1` 下每帧都会留痕。没有新行 + 画面正常，唯一自洽的路径就是
+`hevc_v4l2m2m`。
+
+镜像里**故意保留 H.264-only 驱动**：提交 `hevc.c` 会让驱动广告 HEVC，而守卫
+之下凡是没带 hint 走 VA-API HEVC 的客户端都会看到绿屏；不广告 HEVC，hint 丢了
+最多退到软解（能用）。`hevc.c` 等参考集重建解决并离线验证后再提交。
+
+细节在 `docs/superpowers/plans/2026-12-15-alioth-video-decode.md` 的
+「HEVC — the V4L2 route」一节。另：别在这台 3.8 GB 无 swap 的 VM 上跑全套
+断言循环 —— `assert-alioth-kit.sh` 会两次调 `make-steamos-alioth.sh
+--kernel-only`（真内核构建），把 VM 压到 OOM，桌面跟着一起走；`timeout` 杀脚本
+杀不掉它的 podman/gcc 子进程，压力还会在工具调用结束后继续。跑目标断言就好。
